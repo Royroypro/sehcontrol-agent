@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# Builds
+dist/
+build/
+*.spec
+
+# Virtualenv
+.venv/
+venv/
+
+# Secrets / state
+agent_state.json
+*.token
+*.key
+*.pem
+.env
+.env.*
