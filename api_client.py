@@ -1,28 +1,30 @@
 # ============================================================
-# api_client.py  (simple, estable, Punto 6)
+# api_client.py  (simple, estable, SPEC Sehuacho-v2 / API v2)
 # Responsabilidad:
-# - PAIR: HMAC
-# - POLICY/HEARTBEAT: Bearer (+ query device_uid)
-# - Errores estructurados (ApiError) para decisiones estables
+# - PAIR: HMAC obligatorio (firma sobre el BODY EXACTO enviado)
+# - POLICY: Bearer obligatorio
+# - HEARTBEAT: Bearer obligatorio (HMAC opcional si backend lo pide luego)
+# - Errores estructurados (ApiError)
 # ============================================================
 
 from __future__ import annotations
 
-# ============================================================
-# 0) Imports
-# ============================================================
 import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urljoin
 
 import requests
 
+from logger import log
+
+
 # ============================================================
-# 1) Error estructurado (CLAVE para Punto 6)
+# Error estructurado
 # ============================================================
+
 @dataclass
 class ApiError(RuntimeError):
     op: str
@@ -48,99 +50,152 @@ def _try_json(txt: str) -> Optional[dict]:
         return None
 
 
+def _extract_reason(body: Optional[dict], txt: str) -> Optional[str]:
+    if isinstance(body, dict):
+        return body.get("reason") or body.get("code") or body.get("error") or body.get("message")
+    low = (txt or "").lower()
+    if "bad_signature" in low:
+        return "bad_signature"
+    return None
+
+
 def _raise_api_error(op: str, r: requests.Response) -> None:
     txt = r.text or ""
     body = _try_json(txt)
-    reason = None
-    if isinstance(body, dict):
-        reason = body.get("reason") or body.get("error") or body.get("code")
+    reason = _extract_reason(body, txt)
     raise ApiError(op=op, status=r.status_code, reason=reason, body_text=txt, body_json=body)
 
+
+def _raise_net_error(op: str, e: Exception) -> None:
+    raise ApiError(op=op, status=0, reason="network_error", body_text=repr(e), body_json=None)
+
+
 # ============================================================
-# 2) Helpers URL + HMAC + JSON canónico
+# Helpers URL + JSON canónico + HMAC
 # ============================================================
+
 def _url(base_url: str, path: str) -> str:
-    base = base_url.rstrip("/") + "/"
+    base = (base_url or "").rstrip("/") + "/"
     return urljoin(base, path.lstrip("/"))
 
 
-def hmac_sign_hex(raw: bytes, secret: str) -> str:
+def _stable_json_u0_s0_bytes(payload: dict[str, Any]) -> bytes:
+    """
+    JSON canónico recomendado (json_u0_s0):
+    - ensure_ascii=False (unicode real)
+    - sort_keys=False
+    - separators compactos sin espacios
+    """
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=False).encode("utf-8")
+
+
+def _hmac_sha256_hex(secret: str, raw: bytes) -> str:
     return hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
-def _stable_json_bytes(payload: dict) -> bytes:
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+# ============================================================
+# Endpoints
+# ============================================================
 
-# ============================================================
-# 3) Endpoints
-# ============================================================
-def post_pair(base_url: str, payload: dict, hmac_secret: str, timeout_s: int = 25) -> dict:
+def post_pair(base_url: str, payload: dict[str, Any], hmac_secret: str, timeout_s: int = 25) -> dict[str, Any]:
     """
     POST /client/pair
-    - Requiere HMAC (porque aún no hay token)
+    - HMAC obligatorio (SPEC)
+    - Header: X-SEH-SIGN (SPEC)
+    - Firma sobre el BODY EXACTO (raw bytes) y se envía EXACTAMENTE ese raw con data=raw
     """
-    raw = _stable_json_bytes(payload)
-    sign = hmac_sign_hex(raw, hmac_secret)
+    sec = (hmac_secret or "").strip().strip('"').strip("'")
+    if not sec:
+        raise ApiError("PAIR", 0, reason="missing_hmac_secret", body_text="hmac_secret vacío")
+
+    endpoint = _url(base_url, "/client/pair")
+    raw = _stable_json_u0_s0_bytes(payload)
+    sig = _hmac_sha256_hex(sec, raw)
+
+    # debug seguro (no expone secret)
+    sha12 = hashlib.sha256(raw).hexdigest()[:12]
+    log(f"api_pair_prepare endpoint={endpoint!r} body_len={len(raw)} body_sha12={sha12} sig_len={len(sig)}")
 
     headers = {
         "Accept": "application/json",
-        "Content-Type": "application/json",
-        "X-SEH-SIGN": sign,
+        "Content-Type": "application/json; charset=utf-8",
+        "X-SEH-SIGN": sig,
     }
-    r = requests.post(_url(base_url, "/client/pair"), data=raw, headers=headers, timeout=timeout_s)
+
+    try:
+        r = requests.post(endpoint, data=raw, headers=headers, timeout=timeout_s)
+    except Exception as e:
+        _raise_net_error("PAIR", e)
 
     if r.status_code >= 400:
         _raise_api_error("PAIR", r)
 
     try:
-        return r.json()
+        data = r.json()
     except Exception:
         raise ApiError("PAIR", r.status_code, reason="invalid_json", body_text=r.text or "")
 
+    if not isinstance(data, dict):
+        raise ApiError("PAIR", r.status_code, reason="invalid_response", body_text=r.text or "")
 
-def get_policy(base_url: str, token: str, device_uid: str, timeout_s: int = 25) -> dict:
+    return data
+
+
+def get_policy(base_url: str, token: str, device_uid: str, timeout_s: int = 25) -> dict[str, Any]:
     """
     GET /client/policy?device_uid=...
-    - Bearer token obligatorio
+    - Bearer obligatorio (SPEC)
     """
+    endpoint = _url(base_url, "/client/policy")
+
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {token}",
     }
-    r = requests.get(
-        _url(base_url, "/client/policy"),
-        params={"device_uid": device_uid},
-        headers=headers,
-        timeout=timeout_s,
-    )
+
+    try:
+        r = requests.get(endpoint, params={"device_uid": device_uid}, headers=headers, timeout=timeout_s)
+    except Exception as e:
+        _raise_net_error("POLICY", e)
 
     if r.status_code >= 400:
         _raise_api_error("POLICY", r)
 
     try:
-        return r.json()
+        data = r.json()
     except Exception:
         raise ApiError("POLICY", r.status_code, reason="invalid_json", body_text=r.text or "")
 
+    return data if isinstance(data, dict) else {}
 
-def post_heartbeat(base_url: str, token: str, payload: dict, timeout_s: int = 25) -> dict:
+
+def post_heartbeat(base_url: str, token: str, payload: dict[str, Any], timeout_s: int = 25) -> dict[str, Any]:
     """
     POST /client/heartbeat
-    - Bearer token obligatorio
-    - Respuesta JSON o vacía (se acepta)
+    - Bearer obligatorio (SPEC)
+    - HMAC: "si aplica" -> por ahora NO firmamos (cuando backend lo exija lo agregamos)
     """
+    endpoint = _url(base_url, "/client/heartbeat")
+
     headers = {
         "Accept": "application/json",
-        "Content-Type": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
         "Authorization": f"Bearer {token}",
     }
-    r = requests.post(_url(base_url, "/client/heartbeat"), json=payload, headers=headers, timeout=timeout_s)
+
+    raw = _stable_json_u0_s0_bytes(payload)
+
+    try:
+        r = requests.post(endpoint, data=raw, headers=headers, timeout=timeout_s)
+    except Exception as e:
+        _raise_net_error("HEARTBEAT", e)
 
     if r.status_code >= 400:
         _raise_api_error("HEARTBEAT", r)
 
+    # puede responder vacío
     try:
-        return r.json()
+        data = r.json()
+        return data if isinstance(data, dict) else {"_status": r.status_code, "_raw": r.text}
     except Exception:
         return {"_status": r.status_code, "_raw": r.text}
-

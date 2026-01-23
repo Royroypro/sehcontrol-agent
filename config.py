@@ -11,6 +11,10 @@ except Exception:
     pass
 
 
+# ============================================================
+# 1) SETTINGS (contrato interno del agente)
+# ============================================================
+
 @dataclass(frozen=True)
 class Settings:
     base_url: str
@@ -25,25 +29,66 @@ class Settings:
     related_process_names: list[str]
     service_match_terms: list[str]
 
-    # secrets/state
+    # secrets/state (compatibilidad / info)
     secret_file: str
     programdata_dir: str
 
 
+# ============================================================
+# 2) Helpers
+# ============================================================
+
 def _programdata() -> str:
-    return os.environ.get("ProgramData", r"C:\ProgramData")
+    # Windows real: ProgramData / PROGRAMDATA
+    return (
+        os.environ.get("ProgramData")
+        or os.environ.get("PROGRAMDATA")
+        or r"C:\ProgramData"
+    )
+
+
+def _clean_url(u: str) -> str:
+    u = (u or "").strip()
+    return u.rstrip("/") if u else u
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        v = str(os.environ.get(name, str(default))).strip()
+        return int(v)
+    except Exception:
+        return default
+
+
+def _default_seh_exe() -> str:
+    """
+    Prioriza Program Files (x86) si existe, porque tú a veces instalas ahí.
+    Igual, SEH_EXE tiene prioridad.
+    """
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    pfx86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+
+    cand_x86 = str(Path(pfx86) / "Sehcontrol" / "sehcontrol.exe")
+    cand_pf = str(Path(pf) / "Sehcontrol" / "sehcontrol.exe")
+
+    if Path(cand_x86).is_file():
+        return cand_x86
+    if Path(cand_pf).is_file():
+        return cand_pf
+
+    # fallback por si aún no está instalado
+    return cand_x86
 
 
 def secret_file_path() -> str:
-    pd = _programdata()
-    return str(Path(pd) / "Sehcontrol" / "agent_secret.txt")
+    # solo informativo/compat
+    return str(Path(_programdata()) / "Sehcontrol" / "agent_secret.txt")
 
 
 def load_agent_secret_file(secret_file: str) -> str | None:
     """
-    Lee secret desde:
-      C:\\ProgramData\\Sehcontrol\\agent_secret.txt
-    Devuelve None si no existe o está vacío.
+    (Compatibilidad) Lee secret desde archivo.
+    OJO: por tu requerimiento, NO se usa en load_settings().
     """
     try:
         v = Path(secret_file).read_text(encoding="utf-8").strip().strip('"').strip("'")
@@ -54,22 +99,29 @@ def load_agent_secret_file(secret_file: str) -> str | None:
         return None
 
 
+# ============================================================
+# 3) load_settings (SOLO ENV)
+# ============================================================
+
 def load_settings() -> tuple[Settings, str | None, str | None]:
     """
     Retorna: (settings, hmac_secret, secret_source)
-    secret_source: "file" | "env" | None
+
+    ✅ CONFIGURADO PARA NO USAR ARCHIVO.
+    secret_source: "env" | "fallback" | None
     """
+
     pd = _programdata()
 
-    base_url = os.environ.get("SEH_BASE_URL", "https://sehcontrol.sehuacho.com/api/v2").strip()
-    panel_url = os.environ.get("SEH_PANEL_URL", "https://sehcontrol.sehuacho.com/panel_cliente").strip()
+    base_url = _clean_url(os.environ.get("SEH_BASE_URL", "https://sehcontrol.sehuacho.com/api/v2"))
+    panel_url = _clean_url(os.environ.get("SEH_PANEL_URL", "https://sehcontrol.sehuacho.com/panel_cliente"))
 
-    seh_exe = os.environ.get("SEH_EXE", r"C:\Program Files\Sehcontrol\sehcontrol.exe")
-    seh_proc = "sehcontrol.exe"
+    seh_exe = (os.environ.get("SEH_EXE") or "").strip() or _default_seh_exe()
+    seh_proc = (os.environ.get("SEH_PROC") or "sehcontrol.exe").strip() or "sehcontrol.exe"
 
-    poll_s = int(os.environ.get("SEH_POLL_SECONDS", "60"))
-    hb_s = int(os.environ.get("SEH_HEARTBEAT_SECONDS", "60"))
-    enforce_s = int(os.environ.get("SEH_ENFORCE_SECONDS", "60"))  # 0 disables
+    poll_s = _int_env("SEH_POLL_SECONDS", 60)
+    hb_s = _int_env("SEH_HEARTBEAT_SECONDS", 60)
+    enforce_s = _int_env("SEH_ENFORCE_SECONDS", 60)  # 0 disables
 
     related_process_names = [
         "sehcontrol.exe",
@@ -83,16 +135,27 @@ def load_settings() -> tuple[Settings, str | None, str | None]:
     ]
     service_match_terms = ["sehcontrol"]
 
+    # solo informativo/compatibilidad
     sfile = secret_file_path()
-    file_secret = load_agent_secret_file(sfile)
-    env_secret = os.environ.get("SEH_AGENT_SECRET", "").strip() or None
 
-    if file_secret:
-        hmac_secret = file_secret
-        source = "file"
-    elif env_secret:
+    # ========================================================
+    # SECRET: SOLO ENV
+    # ========================================================
+    env_secret = (os.environ.get("SEH_AGENT_SECRET") or "").strip().strip('"').strip("'") or None
+
+    # Por seguridad, deja el fallback hardcode controlable:
+    # SEH_SECRET_FALLBACK=0 => deshabilita fallback
+    allow_fallback = (os.environ.get("SEH_SECRET_FALLBACK", "1").strip() != "0")
+
+    fallback_secret = "9f3c7a2d8b9e4f1a6c0d4b2e7a9c1f5d8e2a6c9b0f7d4e1a3b8c6d9e2f4a1"
+    fallback_secret = fallback_secret.strip()
+
+    if env_secret:
         hmac_secret = env_secret
         source = "env"
+    elif allow_fallback and fallback_secret:
+        hmac_secret = fallback_secret
+        source = "fallback"
     else:
         hmac_secret = None
         source = None
