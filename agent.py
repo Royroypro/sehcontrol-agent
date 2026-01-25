@@ -9,6 +9,9 @@
 # - Dedupe por PID (una vez por apertura real)
 # - UI Register: si no hay token emite modal SOLO cuando el usuario abre Sehcontrol
 # - NO mostrar UI por poll
+# - ✅ Ignorar eventos IPC viejos (TTL)
+# - ✅ Debounce cuando pid=None (eventos “raros”)
+# - ✅ Blindaje NO-UI en poll (aunque actions_engine se equivoque)
 # ============================================================
 
 from __future__ import annotations
@@ -56,6 +59,15 @@ def dbg(msg: str) -> None:
     # if (os.environ.get("SEHCONTROL_DEBUG") or "").strip() != "1":
     #     return
     log(f"DEBUG {msg}")
+
+
+# ============================================================
+# ✅ Constantes anti-spam / TTL
+# ============================================================
+
+SEH_OPEN_DEDUPE_S = 600          # 10 min (mismo PID)
+SEH_OPEN_NO_PID_DEBOUNCE_S = 10  # 10 s (cuando viene pid=None)
+IPC_EVENT_TTL_S = 30             # 30 s (eventos viejos se descartan)
 
 
 # ============================================================
@@ -176,9 +188,6 @@ def policy_fingerprint_from(policy: dict) -> str:
     return str(fp).strip() if fp else ""
 
 
-
-
-
 def fetch_policy(settings, token: str, device_uid: str) -> Optional[dict]:
     try:
         return get_policy(base_url=settings.base_url, token=token, device_uid=device_uid)
@@ -204,7 +213,6 @@ def _register_body(panel_url: str) -> str:
         "Ingresa tu código PAIR para vincular el dispositivo.\n"
     )
     if panel_url:
-   
         base += "\nSi no tienes uno, entra a tu panel y genera el código."
     return base
 
@@ -305,12 +313,10 @@ def apply_config(cfg: dict, reason: str) -> None:
     log(f"toml_applied reason={reason} toml={toml_path!r}")
 
 
-
-
-
 # ============================================================
 # 7) Trigger seh_open (por IPC) — SOLO 1 vez por PID
 # ============================================================
+
 def handle_seh_open_trigger(
     settings,
     state_file: str,
@@ -320,10 +326,9 @@ def handle_seh_open_trigger(
     """
     Cada vez que el usuario abre Sehcontrol:
       - dedupe por PID
-      - si flag needs_pair => abrir PAIR (modal) y salir (NO matar)
-      - si no hay token => modal registro y salir (NO matar)
-      - con token => traer policy/actions
-      - emitir UI si corresponde (instant)
+      - si flag needs_pair => abrir modal y salir
+      - si no hay token => modal registro y salir
+      - con token => policy/actions + enforce instant
       - SOLO cerrar sehcontrol.exe si policy/actions lo indican
     """
     meta = meta or {}
@@ -338,11 +343,17 @@ def handle_seh_open_trigger(
 
     st = load_state(state_file)
 
-    # Dedupe por PID
+    # ✅ Debounce si viene sin PID (eventos repetidos “raros”)
+    last_any_ts = float(st.get("last_seh_open_any_ts") or 0.0)
+    if pid is None and (now - last_any_ts) < SEH_OPEN_NO_PID_DEBOUNCE_S:
+        dbg(f"seh_open_trigger_skip no_pid debounce age={(now-last_any_ts):.1f}s meta={meta}")
+        return
+
+    # Dedupe por PID (si hay PID)
     last_pid = st.get("last_seh_open_pid_processed")
     last_pid_ts = float(st.get("last_seh_open_pid_processed_ts") or 0.0)
 
-    if pid is not None and last_pid == pid and (now - last_pid_ts) < 600:
+    if pid is not None and last_pid == pid and (now - last_pid_ts) < SEH_OPEN_DEDUPE_S:
         dbg(f"seh_open_trigger_skip same_pid pid={pid} age={(now-last_pid_ts):.1f}s meta={meta}")
         return
 
@@ -350,6 +361,7 @@ def handle_seh_open_trigger(
     save_state_merge(
         state_file,
         {
+            "last_seh_open_any_ts": now,  # ✅
             "last_seh_open_pid_processed": pid,
             "last_seh_open_pid_processed_ts": now,
             "last_seh_open_trigger_meta": meta,
@@ -362,13 +374,13 @@ def handle_seh_open_trigger(
     log(f"seh_open_trigger meta={meta}")
 
     # ------------------------------------------------------------------
-    # 0) Si el poll marcó needs_pair => SOLO abrir modal PAIR (NO matar)
+    # 0) Si el poll marcó needs_pair => SOLO abrir modal PAIR y salir
     # ------------------------------------------------------------------
     try:
         st2 = load_state(state_file)
         if st2.get("needs_pair"):
             title2 = str(st2.get("needs_pair_title") or "Sehcontrol - Registro requerido")
-            body2  = str(st2.get("needs_pair_body") or "Este equipo aún no está registrado.")
+            body2 = str(st2.get("needs_pair_body") or "Este equipo aún no está registrado.")
 
             out = emit_register_modal(title=title2, body=body2)
             log(f"seh_open_pair_from_flag=1 out={out!r}")
@@ -384,7 +396,7 @@ def handle_seh_open_trigger(
         log(f"seh_open_pair_from_flag_error err={e!r}")
 
     # ------------------------------------------------------------------
-    # 1) Token: si no hay => modal registro y salir (NO matar)
+    # 1) Token: si no hay => modal registro y salir
     # ------------------------------------------------------------------
     token = load_token()
     dbg(f"seh_open token_present={bool(token)}")
@@ -421,7 +433,6 @@ def handle_seh_open_trigger(
 
     dbg(f"seh_open actions_keys={list(actions.keys())}")
 
-    # Decisión: por defecto NO cerrar
     force_close = bool(actions.get("force_close"))
     lock_startup = bool(actions.get("lock_startup"))
 
@@ -437,7 +448,7 @@ def handle_seh_open_trigger(
     )
 
     # ------------------------------------------------------------------
-    # 4) Enforce instant (puede emitir modal / mensaje)
+    # 4) Enforce instant
     # ------------------------------------------------------------------
     try:
         dbg("enforce ENTER trigger=instant")
@@ -453,7 +464,7 @@ def handle_seh_open_trigger(
         dbg(f"enforce ERROR trigger=instant err={e!r}")
 
     # ------------------------------------------------------------------
-    # 5) SOLO si toca cerrar: matar PID o fallback por nombre
+    # 5) SOLO si toca cerrar
     # ------------------------------------------------------------------
     if not should_close:
         log(f"seh_open_allow_run pid={pid} exe={settings.seh_proc!r}")
@@ -464,7 +475,6 @@ def handle_seh_open_trigger(
         closed = kill_pid(pid)
 
     if not closed:
-        # fallback por nombre
         try:
             res = subprocess.run(
                 ["taskkill", "/IM", settings.seh_proc, "/T", "/F"],
@@ -481,77 +491,23 @@ def handle_seh_open_trigger(
             log(f"taskkill_name_error exe={settings.seh_proc!r} err={e!r}")
 
 
-    # 2) Token: decidir modal/policy
-    token = load_token()
-    dbg(f"seh_open token_present={bool(token)}")
-
-    # ------------------------------------------------------------------
-    # ✅ NUEVO: si el poll marcó "needs_pair", aquí SÍ abrimos PAIR (seh_open)
-    # ------------------------------------------------------------------
-    try:
-        st2 = load_state(state_file)
-        if st2.get("needs_pair"):
-            title2 = str(st2.get("needs_pair_title") or "Sehcontrol - Registro requerido")
-            body2  = str(st2.get("needs_pair_body") or "Este equipo aún no está registrado.")
-
-            # Ojo: esto emite intent="pair" => ui_helper abre el formulario
-            out = emit_register_modal(title=title2, body=body2)
-            log(f"seh_open_pair_from_flag=1 out={out!r}")
-
-            # limpiar flag para no repetir en la próxima apertura
-            save_state_merge(state_file, {
-                "needs_pair": False,
-                "needs_pair_reason": "",
-                "needs_pair_title": "",
-                "needs_pair_body": "",
-            })
-            return
-    except Exception as e:
-        log(f"seh_open_pair_from_flag_error err={e!r}")
-    # ------------------------------------------------------------------
-
-    if not token:
-        request_register_modal(state_file, reason="seh_open_no_token", panel_url=settings.panel_url)
-        return
-
-    # 3) Con token: policy fresh o cache
-    policy = fetch_policy(settings, token, device_uid)
-    dbg(f"seh_open policy_present={bool(policy)}")
-
-    if policy:
-        save_policy_cache(policy)
-
-    if not policy:
-        cache = load_policy_cache()
-        if cache_is_valid(cache):
-            policy = cache.get("policy")
-            log("seh_open policy_source=cache")
-
-    if not isinstance(policy, dict):
-        dbg("seh_open no_policy -> return")
-        return
-
-    actions = extract_actions(policy)
-    dbg(f"seh_open actions_keys={list(actions.keys()) if isinstance(actions, dict) else 'N/A'}")
-
-    # Enforce instant (apertura real)
-    try:
-        dbg("enforce ENTER trigger=instant")
-        enforce_actions(
-            actions=actions,
-            seh_proc=settings.seh_proc,
-            state=load_state(state_file),
-            save_state=lambda p: save_state_merge(state_file, p),
-            trigger_type="instant",
-        )
-        dbg("enforce EXIT trigger=instant")
-    except Exception as e:
-        dbg(f"enforce ERROR trigger=instant err={e!r}")
-
-
 # ============================================================
 # 8) IPC listener (agent_events)
 # ============================================================
+
+def _payload_ts(payload: dict) -> Optional[float]:
+    """
+    ✅ Lee timestamp de payload (si ui_helper lo manda).
+    Acepta: ts | event_ts | created_ts
+    """
+    for k in ("ts", "event_ts", "created_ts"):
+        if k in payload:
+            try:
+                return float(payload.get(k))
+            except Exception:
+                return None
+    return None
+
 
 def start_ipc_listener(settings, state_file: str, device_uid: str) -> None:
     r"""
@@ -577,6 +533,14 @@ def start_ipc_listener(settings, state_file: str, device_uid: str) -> None:
 
                     etype = (data.get("type") or data.get("event") or "").strip()
                     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+
+                    # ✅ Ignorar eventos viejos (cache en ProgramData)
+                    now = time.time()
+                    ts = _payload_ts(payload)
+                    if ts is not None and (now - ts) > IPC_EVENT_TTL_S:
+                        dbg(f"ipc_skip_old_event age={(now-ts):.1f}s file={getattr(p,'name',p)!r}")
+                        consume_event(p)
+                        continue
 
                     if etype == "sehcontrol_window_open":
                         handle_seh_open_trigger(settings, state_file, device_uid, meta=payload)
@@ -638,8 +602,6 @@ def run_daemon() -> None:
                 time.sleep(settings.poll_s)
                 continue
 
-
-
             policy = fetch_policy(settings, token, device_uid)
             dbg(f"poll policy_present={bool(policy)}")
 
@@ -657,16 +619,12 @@ def run_daemon() -> None:
                 time.sleep(settings.poll_s)
                 continue
 
-
             # ========================================================
             # 0) Manejo "registro requerido" (SIN UI EN POLL)
-            #    - Si el server dice device_not_found/unregistered/etc:
-            #      marcamos estado para que el trigger seh_open abra PAIR
             # ========================================================
             reason = str(policy.get("reason") or "").strip().lower()
 
             if reason in ("device_not_found", "unregistered", "no_device", "not_registered"):
-                # Mensaje preferido desde server si existe
                 actions0 = extract_actions(policy) if isinstance(policy, dict) else {}
                 title0 = str(actions0.get("message_title") or "Sehcontrol - Registro requerido")
                 body0 = str(actions0.get("message_body") or (
@@ -674,7 +632,6 @@ def run_daemon() -> None:
                     "Genere un código PAIR en el panel para vincularlo."
                 ))
 
-                # ✅ NO UI aquí. Solo guardamos la intención para el evento seh_open
                 save_state_merge(state_file, {
                     "needs_pair": True,
                     "needs_pair_reason": reason,
@@ -687,7 +644,6 @@ def run_daemon() -> None:
                 time.sleep(settings.poll_s)
                 continue
             else:
-                # limpiar flag si ya no aplica
                 st_clear = load_state(state_file)
                 if st_clear.get("needs_pair"):
                     save_state_merge(state_file, {
@@ -695,10 +651,22 @@ def run_daemon() -> None:
                         "needs_pair_reason": "",
                     })
 
-
-
-            # 1) enforce actions (poll) — actions_engine debe respetar NO UI
+            # 1) enforce actions (poll) — ✅ blindaje NO-UI aquí
             actions = extract_actions(policy)
+            if not isinstance(actions, dict):
+                actions = {}
+
+            # ✅ Eliminar claves de UI en poll para evitar spam
+            for k in (
+                "show_message",
+                "message_title",
+                "message_body",
+                "message_level",
+                "notify_before_days",
+                "days_left",
+            ):
+                actions.pop(k, None)
+
             try:
                 dbg("enforce ENTER trigger=poll")
                 enforce_actions(
@@ -717,7 +685,6 @@ def run_daemon() -> None:
 
             fp = policy_fingerprint_from(policy)
             if not fp and cfg:
-                # fallback local si backend no manda fingerprint (no ideal)
                 fp = config_fingerprint(cfg)
 
             st = load_state(state_file)
@@ -727,7 +694,7 @@ def run_daemon() -> None:
                 apply_config(cfg, "policy_fp_change")
                 save_state_merge(state_file, {"applied_policy_fp": fp, "last_apply_ts": now})
 
-            # 3) drift enforcement (si enforce_s habilitado)
+            # 3) drift enforcement
             if settings.enforce_s > 0 and cfg and (now - last_check) >= settings.enforce_s:
                 last_check = now
                 toml_path = find_toml_path()
@@ -736,7 +703,7 @@ def run_daemon() -> None:
                         apply_config(cfg, "drift_fix")
                         last_fix = now
 
-            # 4) heartbeat cada heartbeat_s
+            # 4) heartbeat
             if (now - last_hb_ts) >= settings.heartbeat_s:
                 st2 = load_state(state_file)
                 applied_fp2 = str(st2.get("applied_policy_fp") or "")
