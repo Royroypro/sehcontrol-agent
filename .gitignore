@@ -16,6 +16,7 @@ venv/
 
 # Secrets / state
 agent_state.json
+agent_secret.txt
 *.token
 *.key
 *.pem

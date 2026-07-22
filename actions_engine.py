@@ -11,7 +11,7 @@ import hashlib
 from typing import Any, Callable
 
 from logger import log
-from seh_runtime import is_process_running, kill_process
+from seh_runtime import is_process_running, kill_process, start_sehcontrol_only
 from ui_events import emit_ui_event
 
 
@@ -51,6 +51,7 @@ def enforce_actions(
     *,
     actions: dict,
     seh_proc: str,
+    seh_exe: str,
     state: dict[str, Any],
     save_state: Callable[[dict], None],
     trigger_type: str = "poll",  # poll | instant | wmi
@@ -104,6 +105,18 @@ def enforce_actions(
         if kill_process(seh_proc):
             was_killed = True
             seh_running = False
+
+    # --------------------------------------------------------
+    # 4b) Auto-arranque (ensure_running)
+    # --------------------------------------------------------
+    ensure_running = bool(actions.get("ensure_running", False))
+
+    if ensure_running and not must_close and not seh_running:
+        log(f"ensure_running_start proc={seh_proc} exe={seh_exe!r}")
+        try:
+            start_sehcontrol_only(seh_exe)
+        except Exception as e:
+            log(f"ensure_running_start_error err={e!r}")
 
     # --------------------------------------------------------
     # 5) UI — NO MOLESTAR

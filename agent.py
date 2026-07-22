@@ -32,6 +32,7 @@ from api_client import ApiError, get_policy, post_heartbeat
 
 from agent_state import load_state, save_state_merge
 from actions_engine import enforce_actions
+from commands_engine import process_commands
 
 from device import get_or_create_device_uid
 from policy_cache import save_policy_cache, load_policy_cache, cache_is_valid
@@ -165,6 +166,17 @@ def extract_actions(policy: Any) -> dict:
         return v
 
     return {}
+
+
+def extract_commands(policy: Any) -> list[dict]:
+    """
+    SPEC: policy["commands"] es siempre un array (vacío si no hay nada).
+    """
+    if not isinstance(policy, dict):
+        return []
+
+    v = policy.get("commands")
+    return v if isinstance(v, list) else []
 
 
 def pick_config_from_policy(policy: dict) -> dict:
@@ -455,6 +467,7 @@ def handle_seh_open_trigger(
         enforce_actions(
             actions=actions,
             seh_proc=settings.seh_proc,
+            seh_exe=settings.seh_exe,
             state=load_state(state_file),
             save_state=lambda p: save_state_merge(state_file, p),
             trigger_type="instant",
@@ -672,6 +685,7 @@ def run_daemon() -> None:
                 enforce_actions(
                     actions=actions,
                     seh_proc=settings.seh_proc,
+                    seh_exe=settings.seh_exe,
                     state=load_state(state_file),
                     save_state=lambda p: save_state_merge(state_file, p),
                     trigger_type="poll",
@@ -679,6 +693,25 @@ def run_daemon() -> None:
                 dbg("enforce EXIT trigger=poll")
             except Exception as e:
                 dbg(f"enforce ERROR trigger=poll err={e!r}")
+
+            # 1b) canal de comandos bajo demanda (panel -> agente)
+            commands = extract_commands(policy)
+            if commands:
+                st_cmds = load_state(state_file)
+                done_map = st_cmds.get("commands_done") or {}
+                ack_queue = st_cmds.get("command_ack_queue") or {}
+
+                done_map, new_acks = process_commands(
+                    commands, settings.seh_proc, settings.seh_exe, done_map
+                )
+
+                for a in new_acks:
+                    ack_queue[str(a["id"])] = a
+
+                save_state_merge(
+                    state_file,
+                    {"commands_done": done_map, "command_ack_queue": ack_queue},
+                )
 
             # 2) aplicar config SOLO si cambió fingerprint
             cfg = pick_config_from_policy(policy)
@@ -707,6 +740,7 @@ def run_daemon() -> None:
             if (now - last_hb_ts) >= settings.heartbeat_s:
                 st2 = load_state(state_file)
                 applied_fp2 = str(st2.get("applied_policy_fp") or "")
+                ack_queue = st2.get("command_ack_queue") or {}
 
                 hb = {
                     "device_uid": device_uid,
@@ -716,9 +750,23 @@ def run_daemon() -> None:
                     "policy_fingerprint_applied": applied_fp2,
                     "meta": {"hostname": socket.gethostname()},
                 }
+
+                if ack_queue:
+                    hb["command_results"] = [
+                        {
+                            "id": int(k),
+                            "status": v.get("status"),
+                            **({"detail": v["detail"]} if v.get("detail") else {}),
+                        }
+                        for k, v in ack_queue.items()
+                    ]
+
                 post_heartbeat(settings.base_url, token, hb)
                 last_hb_ts = now
                 log("heartbeat_sent")
+
+                if ack_queue:
+                    save_state_merge(state_file, {"command_ack_queue": {}})
 
         except Exception as e:
             log(f"loop_error={e!r}")

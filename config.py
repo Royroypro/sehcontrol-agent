@@ -108,7 +108,7 @@ def load_settings() -> tuple[Settings, str | None, str | None]:
     Retorna: (settings, hmac_secret, secret_source)
 
     ✅ CONFIGURADO PARA NO USAR ARCHIVO.
-    secret_source: "env" | "fallback" | None
+    secret_source: "env" | None
     """
 
     pd = _programdata()
@@ -139,23 +139,13 @@ def load_settings() -> tuple[Settings, str | None, str | None]:
     sfile = secret_file_path()
 
     # ========================================================
-    # SECRET: SOLO ENV
+    # SECRET: SOLO ENV (sin fallback hardcodeado)
     # ========================================================
     env_secret = (os.environ.get("SEH_AGENT_SECRET") or "").strip().strip('"').strip("'") or None
-
-    # Por seguridad, deja el fallback hardcode controlable:
-    # SEH_SECRET_FALLBACK=0 => deshabilita fallback
-    allow_fallback = (os.environ.get("SEH_SECRET_FALLBACK", "1").strip() != "0")
-
-    fallback_secret = "9f3c7a2d8b9e4f1a6c0d4b2e7a9c1f5d8e2a6c9b0f7d4e1a3b8c6d9e2f4a1"
-    fallback_secret = fallback_secret.strip()
 
     if env_secret:
         hmac_secret = env_secret
         source = "env"
-    elif allow_fallback and fallback_secret:
-        hmac_secret = fallback_secret
-        source = "fallback"
     else:
         hmac_secret = None
         source = None
